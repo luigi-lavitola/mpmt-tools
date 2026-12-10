@@ -69,7 +69,7 @@ Browser: http://<daq-pc-ip>:8000 , pulsante start = ricevitore ZMQ su
 dalla pagina.
 
 Limiti noti del plotter: ToT calcolato con i bit sbagliati in
-`ascolta_zmq.py` (corretto: `dur*16 + rise - fall`, unita' 250 ps),
+`ascolta_zmq.py` (corretto: `dur*16 + fall - rise`, unita' 250 ps; anche data-parser-V2 usa il segno opposto),
 eventi LED/PPS letti come hit PMT, lento ad alto rate (una riga SQL per
 hit), lo stop non chiude il socket (riavviare il server per riaprire 5555).
 

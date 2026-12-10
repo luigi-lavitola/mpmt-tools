@@ -35,8 +35,10 @@ single_led.vhd, Tr32_channel.vhd):
   PMT tail    11 TagT[43:30](14) ADC(12) CRC(4)
   LED event   10 010 ...  (3 words)   Tr32/PPS event 10 111 ... (4 words)
 TagT tick = 4 ns, TDC fine code = 250 ps (no DNL calibration here).
-ToT [ns] = dur*4 + (rise - fall)*0.25  (fine code = time from the edge to
-the sampling clock edge); hit time [ns] = TagT*4 - rise*0.25.
+ToT [ns] = dur*4 + (fall - rise)*0.25; hit time [ns] = TagT*4 + rise*0.25.
+Sign checked on the board (2026-12-10): the 8 ns internal pulser gives
+8.4 ns and 8.25 ns at two different pulser phases (rise 14/fall 0/dur 3 and
+rise 2/fall 3/dur 2); the opposite sign gives 15.5 and 7.75 ns.
 
 Requires: pyzmq, numpy (Python >= 3.8). Only the 'record --mss' option
 needs network access to mpmt-mss (plain urllib).
@@ -232,8 +234,8 @@ def decode_words(w):
         "len": (hw & 0xF).astype(np.int8),
         "tagt": tagt,
         "rise": rise, "dur": dur, "fall": fall,
-        "tot_ns": dur * 4.0 + (rise - fall) * 0.25,
-        "t_ns": tagt.astype(np.float64) * 4.0 - rise * 0.25,
+        "tot_ns": dur * 4.0 + (fall - rise) * 0.25,
+        "t_ns": tagt.astype(np.float64) * 4.0 + rise * 0.25,
         "adc": ((tw >> 4) & 0xFFF).astype(np.int16),
         "crc": (tw & 0xF).astype(np.int8),
         "nsub": (pt - ph - 2).astype(np.int16),
