@@ -91,10 +91,18 @@ def cmd_record(args):
         if not args.my_ip:
             sys.exit("--mss needs --my-ip (address of this PC as seen from the board)")
         if args.reset_fifo:
-            # drop the hits accumulated in the FPGA FIFO while nobody was reading the DMA
-            print("mss:", mss_call(args.mss, "fpga.setFifoReset", [True]))
+            # Drop the hits accumulated while nobody was reading the DMA:
+            # - REG 5 (one bit per channel, bit 19 = Tr32 channel) holds the channels in
+            #   reset: their FIFO_single_channel and channel logic are cleared;
+            # - REG 4 bit 9 resets the AXI-stream packet FIFO in front of the DMA.
+            # REG 5 is restored afterwards, so channels kept in reset on purpose stay so.
+            reg5 = mss_call(args.mss, "fpga.readRegister", [5])
+            mss_call(args.mss, "fpga.writeRegister", [5, reg5 | 0xFFFFF])
+            mss_call(args.mss, "fpga.setFifoReset", [True])
             time.sleep(0.01)
-            print("mss:", mss_call(args.mss, "fpga.setFifoReset", [False]))
+            mss_call(args.mss, "fpga.setFifoReset", [False])
+            mss_call(args.mss, "fpga.writeRegister", [5, reg5])
+            print(f"channel FIFOs and AXI-stream FIFO cleared (REG5 restored to 0x{reg5:05x})")
         print("mss:", mss_call(args.mss, "fpga.startAcquisition", [args.my_ip, args.port, args.mpmt_id]))
 
     max_bytes = int(args.max_mb * 1024 * 1024) if args.max_mb else 0
@@ -320,7 +328,7 @@ def main():
     r.add_argument("--my-ip", help="IP of this PC as seen from the board (with --mss)")
     r.add_argument("--mpmt-id", type=int, default=1)
     r.add_argument("--reset-fifo", action="store_true",
-                   help="with --mss: reset the FPGA data FIFO before starting (drops stale hits)")
+                   help="with --mss: clear channel FIFOs and the AXI-stream FIFO before starting (drops stale hits)")
     r.add_argument("--decode", action="store_true", help="decode and summarize at the end")
     r.add_argument("--npz")
     r.add_argument("--csv")
