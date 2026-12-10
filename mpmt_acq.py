@@ -143,7 +143,7 @@ def cmd_record(args):
     for rid, n in ids.items():
         print(f"  mPMT id {rid!r}: {n} messages")
     if args.decode:
-        decode_file(args.output, args.npz, args.csv)
+        decode_file(args.output, args.npz, args.csv, args.hex)
 
 
 # --------------------------------------------------------------------------
@@ -268,8 +268,13 @@ def summarize(hits, stats):
               f" {hits['tot_ns'][m].mean():13.2f} {np.count_nonzero(hits['nsub'][m]):10d}")
 
 
-def decode_file(path, npz=None, csv=None):
+def decode_file(path, npz=None, csv=None, hexout=None):
     w, starts, ids = read_raw(path)
+    if hexout:
+        # one 32-bit word per line, as utils/event-receiver-file.py (Ale-ander/mpmt-readout) writes it,
+        # so that utils/data-parser-V2.py can read it
+        np.savetxt(hexout, w[:, None], fmt="%08x")
+        print(f"{w.size} words written to {hexout}")
     print(f"{path}: {len(starts)} messages, {w.size} words, mPMT ids {sorted(set(ids))}")
     hits, stats = decode_words(w)
     stats["messages"] = len(starts)
@@ -287,7 +292,7 @@ def decode_file(path, npz=None, csv=None):
 
 
 def cmd_decode(args):
-    decode_file(args.input, args.npz, args.csv)
+    decode_file(args.input, args.npz, args.csv, args.hex)
 
 
 def main():
@@ -305,12 +310,14 @@ def main():
     r.add_argument("--decode", action="store_true", help="decode and summarize at the end")
     r.add_argument("--npz")
     r.add_argument("--csv")
+    r.add_argument("--hex", help="also write the words as hex text (input of data-parser-V2.py)")
     r.set_defaults(func=cmd_record)
 
     d = sub.add_parser("decode", help="decode a raw file")
     d.add_argument("input")
     d.add_argument("--npz")
     d.add_argument("--csv")
+    d.add_argument("--hex", help="also write the words as hex text (input of data-parser-V2.py)")
     d.set_defaults(func=cmd_decode)
 
     args = ap.parse_args()
