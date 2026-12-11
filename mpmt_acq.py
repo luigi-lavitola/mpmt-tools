@@ -112,6 +112,7 @@ def cmd_record(args):
     ids = {}
     t0 = time.monotonic()
     t_last = t0
+    t_flush = t0
     b_last = 0
     poller = zmq.Poller()
     poller.register(sock, zmq.POLLIN)
@@ -140,6 +141,9 @@ def cmd_record(args):
                         n_msg += 1
                         n_bytes += len(data)
                         ids[rid] = ids.get(rid, 0) + 1
+                if args.flush and now - t_flush >= args.flush:
+                    f.flush()  # keep the file readable while the run is going
+                    t_flush = now
                 if now - t_last >= 1.0:
                     rate = (n_bytes - b_last) / (now - t_last) / 1e6
                     print(f"\r{now - t0:7.1f} s  {n_msg:9d} msg  {n_bytes / 1e6:9.2f} MB  {rate:6.2f} MB/s", end="", flush=True)
@@ -326,6 +330,9 @@ def main():
     r.add_argument("--port", type=int, default=5555)
     r.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl-C)")
     r.add_argument("--max-mb", type=float, default=0, help="stop after this many MB")
+    r.add_argument("--flush", type=float, default=30,
+                   help="write the data to disk every N seconds, so the file can be analysed during the run "
+                        "(default 30, 0 = only when the 4 MB buffer is full)")
     r.add_argument("--mss", help="mpmt-mss RPC URL: start/stop evproducer automatically")
     r.add_argument("--my-ip", help="IP of this PC as seen from the board (with --mss)")
     r.add_argument("--mpmt-id", type=int, default=1)

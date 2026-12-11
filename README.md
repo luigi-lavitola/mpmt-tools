@@ -10,6 +10,9 @@ PC-side test tools for the Hyper-K mPMT and notes on taking data with them.
   file, plus numpy decoding (PMT hits, LED, PPS, per-channel pedestal,
   integrity checks: duplicates, time going back, orphan/zero words).
   Needs pyzmq and numpy.
+- `stability.py` - charge (ADC), ToT and rate vs time in fixed chunks, with
+  linear drift fits and a plot; works on a run that is still being taken
+  (`mpmt_acq` writes to disk every 30 s, `--flush`).
 - `mcc_pl_reload.sh` - reloads the PL of an MCC V1 without rebooting it
   (see below).
 - `configs/` - snapshots of the writable RunControl registers, to restore a
