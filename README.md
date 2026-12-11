@@ -52,6 +52,15 @@ receiver never slows evproducer down. `decode` gives the per-channel
 pedestal and rate and the integrity checks. `--hex` writes the format of
 event-receiver-file.py, readable by `data-parser-V2.py`.
 
+TDC fine-code calibration (code density, needs hits whose phase is uncorrelated
+with the clock, e.g. dark counts or an external generator):
+```bash
+python mpmt_acq.py tdccal run1.npz -o tdc_lut.json          # per channel and edge
+python mpmt_acq.py decode run2.raw --tdc-lut tdc_lut.json --npz run2.npz
+```
+Calibrated `t_ns` and `tot_ns` use the measured code widths instead of 250 ps
+per code; channels missing from the LUT keep the nominal values.
+
 `--reset-fifo` (with `--mss`) clears the channel FIFOs and the AXI-stream
 FIFO before starting, to drop the hits accumulated while nobody was reading.
 

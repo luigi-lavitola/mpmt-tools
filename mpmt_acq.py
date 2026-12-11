@@ -36,6 +36,7 @@ single_led.vhd, Tr32_channel.vhd):
   LED event   10 010 ...  (3 words)   Tr32/PPS event 10 111 ... (4 words)
 TagT tick = 4 ns, TDC fine code = 250 ps (no DNL calibration here).
 ToT [ns] = dur*4 + (fall - rise)*0.25; hit time [ns] = TagT*4 + rise*0.25.
+With --tdc-lut the fine codes are replaced by calibrated times (see tdccal).
 Sign checked on the board (2026-12-10): the 8 ns internal pulser gives
 8.4 ns and 8.25 ns at two different pulser phases (rise 14/fall 0/dur 3 and
 rise 2/fall 3/dur 2); the opposite sign gives 15.5 and 7.75 ns.
@@ -162,7 +163,7 @@ def cmd_record(args):
     for rid, n in ids.items():
         print(f"  mPMT id {rid!r}: {n} messages")
     if args.decode:
-        decode_file(args.output, args.npz, args.csv, args.hex)
+        decode_file(args.output, args.npz, args.csv, args.hex, args.tdc_lut)
 
 
 # --------------------------------------------------------------------------
@@ -267,6 +268,68 @@ def decode_words(w):
     return hits, stats
 
 
+# --------------------------------------------------------------------------
+# TDC fine-code calibration (code density)
+# --------------------------------------------------------------------------
+# The fine TDC splits the 4 ns clock period in 16 codes that are not all 250 ps
+# wide. With hits whose phase is uncorrelated with the clock (dark counts, an
+# external generator), the occupancy of each code is proportional to its width.
+# The LUT gives, per channel and per edge, the time of each code in ns measured
+# from the start of the 4 ns period, using the same convention as the nominal
+# code*0.25 (bin centre - half a nominal bin): a perfect TDC gives code*0.25.
+LUT_MIN_HITS = 20000
+
+
+def code_density_lut(codes):
+    width = np.bincount(codes, minlength=16)[:16] / codes.size * 4.0
+    edges = np.concatenate([[0.0], np.cumsum(width)])
+    return (edges[:-1] + edges[1:]) / 2 - 0.125, width
+
+
+def cmd_tdccal(args):
+    if args.input.endswith(".npz"):
+        hits = dict(np.load(args.input))
+    else:
+        hits, _ = decode_words(read_raw(args.input)[0])
+    out = {"source": os.path.basename(args.input), "units": "ns from the start of the 4 ns period, "
+           "same convention as code*0.25", "channels": {}}
+    print(f"{'ch':>3} {'hits':>8}  {'rise DNL rms':>12} {'max':>6}  {'fall DNL rms':>12} {'max':>6}  narrowest code")
+    for ch in np.unique(hits["channel"]):
+        m = hits["channel"] == ch
+        if m.sum() < args.min_hits:
+            print(f"{ch:3d} {m.sum():8d}  skipped (fewer than {args.min_hits} hits)")
+            continue
+        lr, wr = code_density_lut(hits["rise"][m].astype(int))
+        lf, wf = code_density_lut(hits["fall"][m].astype(int))
+        out["channels"][str(int(ch))] = {"hits": int(m.sum()), "rise": np.round(lr, 4).tolist(),
+                                         "fall": np.round(lf, 4).tolist(),
+                                         "rise_width": np.round(wr, 4).tolist(), "fall_width": np.round(wf, 4).tolist()}
+        dr, df = wr / 0.25 - 1, wf / 0.25 - 1
+        print(f"{ch:3d} {m.sum():8d}  {dr.std():12.3f} {np.abs(dr).max():6.3f}  {df.std():12.3f} {np.abs(df).max():6.3f}"
+              f"  rise {wr.argmin()} ({wr.min() * 1e3:.0f} ps), fall {wf.argmin()} ({wf.min() * 1e3:.0f} ps)")
+    with open(args.output, "w") as f:
+        json.dump(out, f, indent=1)
+    print(f"LUT for {len(out['channels'])} channel(s) -> {args.output}")
+
+
+def apply_tdc_lut(hits, path):
+    with open(path) as f:
+        lut = json.load(f)["channels"]
+    cal = np.zeros(hits["channel"].size, bool)
+    for ch, l in lut.items():
+        m = hits["channel"] == int(ch)
+        if not m.any():
+            continue
+        lr, lf = np.asarray(l["rise"]), np.asarray(l["fall"])
+        r, fl = hits["rise"][m].astype(int), hits["fall"][m].astype(int)
+        hits["t_ns"][m] = hits["tagt"][m].astype(np.float64) * 4.0 + lr[r]
+        hits["tot_ns"][m] = hits["dur"][m] * 4.0 + (lf[fl] - lr[r])
+        cal |= m
+    hits["tdc_cal"] = cal
+    print(f"TDC LUT {path}: calibrated {int(cal.sum())} of {cal.size} hits "
+          f"(channels {sorted(int(c) for c in lut)})")
+
+
 def summarize(hits, stats):
     print("\n== data integrity ==")
     for k, v in stats.items():
@@ -294,7 +357,7 @@ def summarize(hits, stats):
               f" {hits['tot_ns'][m].mean():13.2f} {np.count_nonzero(hits['nsub'][m]):10d}")
 
 
-def decode_file(path, npz=None, csv=None, hexout=None):
+def decode_file(path, npz=None, csv=None, hexout=None, tdc_lut=None):
     w, starts, ids = read_raw(path)
     if hexout:
         # one 32-bit word per line, as utils/event-receiver-file.py (Ale-ander/mpmt-readout) writes it,
@@ -304,6 +367,8 @@ def decode_file(path, npz=None, csv=None, hexout=None):
     print(f"{path}: {len(starts)} messages, {w.size} words, mPMT ids {sorted(set(ids))}")
     hits, stats = decode_words(w)
     stats["messages"] = len(starts)
+    if tdc_lut:
+        apply_tdc_lut(hits, tdc_lut)
     summarize(hits, stats)
     if npz:
         np.savez_compressed(npz, **hits)
@@ -312,13 +377,13 @@ def decode_file(path, npz=None, csv=None, hexout=None):
         cols = ["channel", "tagt", "t_ns", "rise", "dur", "fall", "tot_ns", "adc", "nsub", "state", "crc", "dup"]
         arr = np.column_stack([hits[c].astype(np.float64) for c in cols])
         np.savetxt(csv, arr, delimiter=",", header=",".join(cols), comments="",
-                   fmt=["%d", "%d", "%.2f", "%d", "%d", "%d", "%.2f", "%d", "%d", "%d", "%d", "%d"])
+                   fmt=["%d", "%d", "%.3f", "%d", "%d", "%d", "%.3f", "%d", "%d", "%d", "%d", "%d"])
         print(f"hits saved to {csv}")
     return hits, stats
 
 
 def cmd_decode(args):
-    decode_file(args.input, args.npz, args.csv, args.hex)
+    decode_file(args.input, args.npz, args.csv, args.hex, args.tdc_lut)
 
 
 def main():
@@ -342,6 +407,7 @@ def main():
     r.add_argument("--npz")
     r.add_argument("--csv")
     r.add_argument("--hex", help="also write the words as hex text (input of data-parser-V2.py)")
+    r.add_argument("--tdc-lut", help="with --decode: TDC fine-code calibration (JSON written by tdccal)")
     r.set_defaults(func=cmd_record)
 
     d = sub.add_parser("decode", help="decode a raw file")
@@ -349,7 +415,15 @@ def main():
     d.add_argument("--npz")
     d.add_argument("--csv")
     d.add_argument("--hex", help="also write the words as hex text (input of data-parser-V2.py)")
+    d.add_argument("--tdc-lut", help="TDC fine-code calibration (JSON written by tdccal)")
     d.set_defaults(func=cmd_decode)
+
+    c = sub.add_parser("tdccal", help="code-density calibration of the TDC fine codes, per channel and edge "
+                                      "(needs hits uncorrelated with the clock: dark counts, external generator)")
+    c.add_argument("input", help="raw file or .npz from decode")
+    c.add_argument("-o", "--output", required=True, help="LUT file (JSON)")
+    c.add_argument("--min-hits", type=int, default=LUT_MIN_HITS, help=f"minimum hits per channel (default {LUT_MIN_HITS})")
+    c.set_defaults(func=cmd_tdccal)
 
     args = ap.parse_args()
     args.func(args)
