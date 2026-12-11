@@ -1,16 +1,18 @@
 #!/bin/bash
 # Hot-reload the PL of the MCC V1 (ZynqMP) without rebooting.
 #
-# All mPMT ethernet ports AND the management port (eth9) are AXI Ethernet in the
-# PL, so ssh drops during the reload: run this detached on the MCC:
+# All mPMT ethernet ports AND the management port are AXI Ethernet in the PL,
+# so ssh drops during the reload: run this detached on the MCC:
 #   setsid nohup /root/mcc_pl_reload.sh <file.bit.bin in /lib/firmware> > /dev/null 2>&1 &
 # Log: /root/plreload_<date>.log
 #
-# Safety net: if eth9 cannot reach the gateway within $TIMEOUT s after the
-# reload, the board reboots (BOOT.BIN is untouched -> old firmware comes back).
+# The management interface, its address and the gateway are taken from the
+# default route before the reload (no site-specific addresses in this script).
+# Safety net: if the management interface cannot reach the gateway within
+# $TIMEOUT s after the reload, the board reboots (BOOT.BIN is untouched -> the
+# old firmware comes back).
 
 BIT="$1"
-GW=<gateway>
 TIMEOUT=120
 LOG=/root/plreload_$(date +%Y%m%d_%H%M%S).log
 exec >>"$LOG" 2>&1
@@ -40,6 +42,10 @@ reboot_fallback() { echo "FALLBACK: $1 -> reboot"; sync; sleep 2; reboot; exit 1
 
 date
 cat /sys/class/fpga_manager/fpga0/state
+read -r GW MGMT_IF < <(ip route show default | awk '{print $3, $5; exit}')
+MGMT_CIDR=$(ip -o -4 addr show dev "$MGMT_IF" | awk '{print $4; exit}')
+[ -n "$GW" ] && [ -n "$MGMT_IF" ] && [ -n "$MGMT_CIDR" ] || { echo "cannot determine management interface"; exit 1; }
+echo "management: $MGMT_IF $MGMT_CIDR via $GW"
 ip -o -4 addr show > /root/plreload_addrs.txt
 cat /root/plreload_addrs.txt
 
@@ -69,31 +75,31 @@ for b in $INTCS; do
   mem wr $((b + 0x1c)) 0x3               # MER: ME | HIE
 done
 
-# --- rebind in original order (keeps eth1..eth9 names)
+# --- rebind in original order (keeps the ethN names)
 for d in $GPIOS;   do echo $d > /sys/bus/platform/drivers/gpio-xilinx/bind; done
 for d in $AXIENET; do echo $d > /sys/bus/platform/drivers/xilinx_axienet/bind; sleep 0.3; done
 ip -br link
 
-# --- restore addresses (static ones; eth9 via dhcpcd, static fallback)
+# --- restore addresses (static ones; management via dhcpcd, static fallback)
 while read -r _ ifc _ cidr _; do
   ip link set "$ifc" up
   [ "$ifc" = lo ] && continue
-  [ "$ifc" = eth9 ] && continue
+  [ "$ifc" = "$MGMT_IF" ] && continue
   ip addr add "$cidr" dev "$ifc" 2>/dev/null
 done < /root/plreload_addrs.txt
-ip link set eth9 up
+ip link set "$MGMT_IF" up
 
 ok=0
 for i in $(seq 1 $TIMEOUT); do
-  if [ $i -eq 30 ] && ! ip -4 addr show eth9 | grep -q <mcc-ip>; then
+  if [ $i -eq 30 ] && ! ip -4 addr show "$MGMT_IF" | grep -q "${MGMT_CIDR%/*}"; then
     echo "no DHCP lease yet, static fallback"
-    ip addr add <mcc-ip>/16 dev eth9; ip route add default via $GW dev eth9
+    ip addr add "$MGMT_CIDR" dev "$MGMT_IF"; ip route add default via "$GW" dev "$MGMT_IF"
   fi
-  if ping -c1 -W1 -I eth9 $GW >/dev/null 2>&1; then ok=1; break; fi
+  if ping -c1 -W1 -I "$MGMT_IF" "$GW" >/dev/null 2>&1; then ok=1; break; fi
   sleep 1
 done
-[ $ok = 1 ] || reboot_fallback "eth9 cannot reach $GW"
-echo "eth9 OK after ${i}s"
+[ $ok = 1 ] || reboot_fallback "$MGMT_IF cannot reach $GW"
+echo "$MGMT_IF OK after ${i}s"
 
 systemctl start dnsmasq
 supervisorctl start mcc-ws

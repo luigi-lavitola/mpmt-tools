@@ -1,82 +1,114 @@
 # mpmt-tools
 
-Strumenti di test per l'mPMT (lato PC) e istruzioni per la presa dati su
-the DAQ PC.
+PC-side test tools for the Hyper-K mPMT and notes on taking data with them.
 
-- `clock_monitor.py` - monitor a lungo termine di clock, PLL e link Tr32/TagT via mpmt-mss (JSON-RPC).
-  Richiede solo la libreria standard.
-- `mpmt_acq.py` - presa dati veloce da evproducer (ZMQ ROUTER) su file raw + decodifica con numpy
-  (hit PMT, LED, PPS, pedestal per canale, controlli di integrita': duplicati, tempo all'indietro,
-  parole orfane/zero). Richiede pyzmq e numpy.
+- `clock_monitor.py` - long-term monitor of the clock, PLL and Tr32/TagT link
+  through mpmt-mss (JSON-RPC). Standard library only.
+- `start_clock_monitor.sh` - starts `clock_monitor.py` in the background,
+  unbuffered, with log and CSV in `~/git/logs`.
+- `mpmt_acq.py` - fast data taking from evproducer (ZMQ ROUTER) into a raw
+  file, plus numpy decoding (PMT hits, LED, PPS, per-channel pedestal,
+  integrity checks: duplicates, time going back, orphan/zero words).
+  Needs pyzmq and numpy.
+- `mcc_pl_reload.sh` - reloads the PL of an MCC V1 without rebooting it
+  (see below).
+- `configs/` - snapshots of the writable RunControl registers, to restore a
+  board configuration after a PL reload.
 
-## Repo in ~/git
+## Related repositories
 
-| cartella | cosa | note |
-|---|---|---|
-| `mpmt-mss` | slow control JSON-RPC (gira sulla scheda, porta 8000) | gtortone |
-| `mpmt-readout` | evproducer (scheda) + utils Python | branch `ale-main` = fork Ale-ander con parser |
-| `mPMT-data-plotter` | webapp Django (istogrammi ADC, ToT vs ADC) | Ale-ander |
-| `mpmt-tools` | questo repo | locale |
-| `venv-mpmt` | Python 3.12 + django, pyzmq, numpy, plotly, pandas, matplotlib | creato con uv |
+| repository | what |
+|---|---|
+| `mpmt-mss` | JSON-RPC slow control running on the board (port 8000) |
+| `mpmt-readout` | evproducer (board) and Python utilities; the `ale-main` branch (Ale-ander fork) has the data parser |
+| `mPMT-data-plotter` | Django web app (ADC histograms, ToT vs ADC) |
 
-Firmware: `the mpmt-firmware repository`.
+A Python 3.12 virtual environment with django, pyzmq, numpy, plotly, pandas
+and matplotlib covers all of them.
+
+## Data flow
+
+```
+board: evproducer (DEALER, id = mPMT id) --tcp--> PC:5555 (ROUTER)
+```
+Only **one receiver at a time** can listen on the port (plotter, mpmt_acq
+or event-receiver-file). evproducer is started and stopped through
+mpmt-mss: `fpga.startAcquisition(host, port, mPMTID)` /
+`fpga.stopAcquisition()`, where `host` is the address of the PC as seen
+from the board. The PC must accept incoming connections on that port.
+
+## 1. Fast data taking (recommended for long or high-rate runs)
 
 ```bash
-source ~/git/venv-mpmt/bin/activate
+python mpmt_acq.py record -o run1.raw --duration 60 \
+    --mss http://<mpmt>:8000/rpc --my-ip <pc-address> --decode --npz run1.npz
+python mpmt_acq.py decode run1.raw --csv run1.csv --hex run1.txt
 ```
+Messages are written as they arrive, with no parsing during the run, so the
+receiver never slows evproducer down. `decode` gives the per-channel
+pedestal and rate and the integrity checks. `--hex` writes the format of
+event-receiver-file.py, readable by `data-parser-V2.py`.
 
-## Flusso dei dati
+`--reset-fifo` (with `--mss`) clears the channel FIFOs and the AXI-stream
+FIFO before starting, to drop the hits accumulated while nobody was reading.
 
-```
-scheda: evproducer (DEALER, id = mPMT id) --tcp--> PC:5555 (ROUTER)
-```
-Su una porta puo' ascoltare **un solo ricevitore alla volta** (plotter,
-mpmt_acq o event-receiver-file). evproducer si avvia/ferma via mpmt-mss:
-`fpga.startAcquisition(host, port, mPMTID)` / `fpga.stopAcquisition()`,
-dove `host` e' l'IP di questo PC visto dalla scheda.
-
-## 1. Presa dati veloce (consigliata per run lunghi o ad alto rate)
+## 2. mpmt-readout utilities (branch ale-main)
 
 ```bash
-python ~/git/mpmt-tools/mpmt_acq.py record -o run1.raw --duration 60 \
-    --mss http://<mpmt>:8000/rpc --my-ip <daq-pc-ip> --decode --npz run1.npz
-python ~/git/mpmt-tools/mpmt_acq.py decode run1.raw --csv run1.csv --hex run1.txt
+cd mpmt-readout/utils
+python event-receiver-file.py <n_messages> run1      # -> run1.txt (one hex word per line)
+python data-parser-V2.py run1.txt run1               # -> run1.csv (hits, subhits, CRC)
 ```
-Scrive i messaggi cosi' come arrivano (nessun parsing durante la presa
-dati: il ricevitore non rallenta mai evproducer). `decode` da' pedestal e
-rate per canale e i controlli di integrita' (duplicati, tempo all'indietro,
-parole orfane/zero). `--hex` produce il formato di event-receiver-file.py,
-leggibile da `data-parser-V2.py`.
+event-receiver-file.py reopens the file for every word: fine for a few
+messages, not for high-rate runs (use mpmt_acq with `--hex`).
 
-## 2. Tool di Alessandro (mpmt-readout, branch ale-main)
+## 3. Web plotter
 
 ```bash
-cd ~/git/mpmt-readout/utils
-python event-receiver-file.py <n_messaggi> run1      # -> run1.txt (una parola hex per riga)
-python data-parser-V2.py run1.txt run1               # -> run1.csv (hit, subhit, CRC)
-```
-event-receiver-file.py riapre il file per ogni parola: va bene per pochi
-messaggi, non per run ad alto rate (usare mpmt_acq + `--hex`).
-
-## 3. Plotter web
-
-```bash
-cd ~/git/mPMT-data-plotter
+cd mPMT-data-plotter
 python manage.py runserver 0.0.0.0:8000
 ```
-Browser: http://<daq-pc-ip>:8000 , pulsante start = ricevitore ZMQ su
-5555, poi avviare evproducer. Il database e' SQLite (`db.sqlite3`), reset
-dalla pagina.
+Open port 8000 in a browser, press start (ZMQ receiver on 5555), then start
+evproducer. The database is SQLite (`db.sqlite3`) and can be reset from the
+page.
 
-Limiti noti del plotter: ToT calcolato con i bit sbagliati in
-`ascolta_zmq.py` (corretto: `dur*16 + fall - rise`, unita' 250 ps; anche data-parser-V2 usa il segno opposto),
-eventi LED/PPS letti come hit PMT, lento ad alto rate (una riga SQL per
-hit), lo stop non chiude il socket (riavviare il server per riaprire 5555).
+Known limits of the plotter: ToT computed with the wrong sign in
+`ascolta_zmq.py` (correct: `dur*16 + fall - rise`, in 250 ps units;
+data-parser-V2 has the same sign issue), LED/PPS events read as PMT hits,
+slow at high rate (one SQL row per hit), stop does not close the socket
+(restart the server to reopen 5555).
 
-## Note
+## Clock monitor
 
-- evproducer: con ricevitore lento (EAGAIN) i buffer passano dalla cache su
-  disco che rimanda 32 KB invece della lunghezza vera -> eventi vecchi
-  duplicati e ordine invertito. `mpmt_acq decode` li segnala
+```bash
+./start_clock_monitor.sh http://<mss-host>:<port>/rpc
+```
+Each `getClockStatus` read clears the sticky flags in the firmware, so do not
+run other pollers of the clock status at the same time.
+
+## MCC V1 PL reload
+
+On the MCC V1 all ethernet ports, including the management one, are AXI
+Ethernet in the PL, and the mPMT port interrupts go through an AXI INTC in
+the PL. `mcc_pl_reload.sh` stops the services using the PL, unbinds the
+ethernet and GPIO drivers, programs the bitstream through fpga_manager,
+restores the INTC registers, rebinds the drivers in the original order and
+restarts dnsmasq and mcc-ws. If the management interface cannot reach the
+gateway afterwards, it reboots the board (BOOT.BIN is not touched, so the
+previous firmware comes back).
+
+```bash
+bootgen -image x.bif -arch zynqmp -process_bitstream bin -w on   # .bit -> .bit.bin
+scp file.bit.bin root@<mcc>:/lib/firmware/
+ssh root@<mcc> 'setsid nohup /root/mcc_pl_reload.sh file.bit.bin > /dev/null 2>&1 < /dev/null &'
+```
+The reload stops the clock to the mPMTs for a few seconds. The change is
+not persistent: a reboot restores the firmware in BOOT.BIN.
+
+## Notes
+
+- evproducer: with a slow receiver (EAGAIN) buffers go through the disk
+  cache, which re-sends 32 KB instead of the real length -> old events
+  duplicated and out of order. `mpmt_acq decode` flags them
   (`pmt_duplicate_hits`, `pmt_time_going_back`).
-- Fine time TDC: codice x 250 ps, senza calibrazione code-density.
+- TDC fine time: code x 250 ps, no code-density calibration.
