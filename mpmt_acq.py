@@ -264,7 +264,7 @@ def decode_words(w):
     stats["pmt_hits"] = int(ph.size)
     stats["led_events"] = int(np.count_nonzero(ht == 2))
     stats["pps_events"] = int(np.count_nonzero(ht == 7))
-    stats["other_type_events"] = int(np.count_nonzero((ht != 0) & (ht != 2) & (ht != 7)))
+    stats["other_type_events"] = int(np.count_nonzero((ht != 0) & (ht != 2) & (ht != 3) & (ht != 7)))
     return hits, stats
 
 
@@ -357,6 +357,86 @@ def summarize(hits, stats):
               f" {hits['tot_ns'][m].mean():13.2f} {np.count_nonzero(hits['nsub'][m]):10d}")
 
 
+def decode_leds(w):
+    """LED flash packets (single_led.vhd), 3 words:
+         10 010 addr(5) fired(7) DAC(12) burst[13:11]
+         00 burst[10:0] TagT[43:25]
+         11 TagT[24:0] 00000
+    addr is the firmware channel of the LED-FEB connector, burst the flash index
+    in the burst (0 = first flash), TagT the flash time in global time."""
+    h = np.flatnonzero(((w >> 30) == 2) & (((w >> 27) & 0x7) == 2))
+    h = h[h + 2 < w.size]
+    ok = ((w[h + 1] >> 30) == 0) & ((w[h + 2] >> 30) == 3) & ((w[h + 2] & 0x1F) == 0)
+    bad = int(np.count_nonzero(~ok))
+    h = h[ok]
+    w1, w2, w3 = (w[h + i].astype(np.uint64) for i in range(3))
+    return {
+        "led_addr": ((w1 >> 22) & 0x1F).astype(np.int16),
+        "led_fired": ((w1 >> 15) & 0x7F).astype(np.int16),
+        "led_dac": ((w1 >> 3) & 0xFFF).astype(np.int16),
+        "led_burst": (((w1 & 0x7) << 11) | ((w2 >> 19) & 0x7FF)).astype(np.int32),
+        "led_tagt": ((w2 & 0x7FFFF) << 25) | ((w3 >> 5) & 0x1FFFFFF),
+    }, bad
+
+
+def summarize_leds(leds, bad):
+    n = leds["led_addr"].size
+    print(f"\n== LED flashes: {n}  (malformed packets: {bad}) ==")
+    if not n:
+        return
+    print("  addr  flashes  idx first..last  missing  dup  fired  DAC     first TagT     dT mean[ns]  dT min..max[ns]")
+    for a in np.unique(leds["led_addr"]):
+        m = leds["led_addr"] == a
+        idx, t = leds["led_burst"][m], leds["led_tagt"][m].astype(np.int64)
+        # every burst restarts from index 0: count missing indices within each burst
+        starts = np.flatnonzero(np.diff(idx, prepend=idx[0] + 1) <= 0)
+        missing = sum(int(idx[s:e].max()) + 1 - np.unique(idx[s:e]).size
+                      for s, e in zip(starts, np.append(starts[1:], idx.size)))
+        dup = idx.size - np.unique(np.stack([idx.astype(np.int64), t], 1), axis=0).shape[0]
+        dt = np.diff(t) * 4.0
+        dts = f"{dt.mean():11.1f}  {dt.min():.0f}..{dt.max():.0f}" if dt.size else ""
+        print(f"  {a:4d} {m.sum():8d}  {idx[0]:5d}..{idx[-1]:<5d} {missing:8d} {dup:4d}"
+              f"  {sorted(set(leds['led_fired'][m].tolist()))!s:6s} {sorted(set(leds['led_dac'][m].tolist()))!s:6s}"
+              f" {t[0]:14d}  {dts}  ({starts.size} burst(s))")
+
+
+def decode_ext_trig(w):
+    """External trigger packets (ext_trig_channel.vhd, Manchester frames on EXT_TRG), 3 words:
+         10 011 crc_ok 00 data[27:4]
+         00 data[3:0] TagT[43:18]
+         11 TagT[17:0] 000000000000
+    TagT is latched when the frame is decoded (~2.4 us after its start bit)."""
+    h = np.flatnonzero(((w >> 30) == 2) & (((w >> 27) & 0x7) == 3))
+    h = h[h + 2 < w.size]
+    ok = ((w[h + 1] >> 30) == 0) & ((w[h + 2] >> 30) == 3) & ((w[h + 2] & 0xFFF) == 0)
+    bad = int(np.count_nonzero(~ok))
+    h = h[ok]
+    w1, w2, w3 = (w[h + i].astype(np.uint64) for i in range(3))
+    return {
+        "trg_crc_ok": ((w1 >> 26) & 0x1).astype(bool),
+        "trg_data": (((w1 & 0xFFFFFF) << 4) | ((w2 >> 26) & 0xF)).astype(np.uint32),
+        "trg_tagt": ((w2 & 0x3FFFFFF) << 18) | ((w3 >> 12) & 0x3FFFF),
+    }, bad
+
+
+def summarize_ext_trig(trg, bad):
+    n = trg["trg_data"].size
+    print(f"\n== External trigger frames: {n}  (malformed packets: {bad}) ==")
+    if not n:
+        return
+    good = trg["trg_crc_ok"]
+    d, t = trg["trg_data"][good].astype(np.int64), trg["trg_tagt"][good].astype(np.int64)
+    print(f"  CRC ok: {good.sum()}   CRC bad: {(~good).sum()}")
+    if d.size:
+        # with the MCC bench source in counter mode, data is a 28-bit frame counter
+        step = np.diff(d) % (1 << 28)
+        print(f"  data first..last: {d[0]}..{d[-1]}   steps != 1: {np.count_nonzero(step != 1)}"
+              f"   missing (counter mode): {int(np.sum(step[step > 1] - 1))}")
+        if t.size > 1:
+            dt = np.diff(t) * 4.0
+            print(f"  first TagT {t[0]}   dT mean {dt.mean():.1f} ns   min..max {dt.min():.0f}..{dt.max():.0f} ns")
+
+
 def decode_file(path, npz=None, csv=None, hexout=None, tdc_lut=None):
     w, starts, ids = read_raw(path)
     if hexout:
@@ -370,8 +450,14 @@ def decode_file(path, npz=None, csv=None, hexout=None, tdc_lut=None):
     if tdc_lut:
         apply_tdc_lut(hits, tdc_lut)
     summarize(hits, stats)
+    leds, led_bad = decode_leds(w)
+    if leds["led_addr"].size or led_bad:
+        summarize_leds(leds, led_bad)
+    trg, trg_bad = decode_ext_trig(w)
+    if trg["trg_data"].size or trg_bad:
+        summarize_ext_trig(trg, trg_bad)
     if npz:
-        np.savez_compressed(npz, **hits)
+        np.savez_compressed(npz, **hits, **leds, **trg)
         print(f"\nhits saved to {npz}")
     if csv:
         cols = ["channel", "tagt", "t_ns", "rise", "dur", "fall", "tot_ns", "adc", "nsub", "state", "crc", "dup"]

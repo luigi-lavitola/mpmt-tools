@@ -10,6 +10,9 @@ PC-side test tools for the Hyper-K mPMT and notes on taking data with them.
   file, plus numpy decoding (PMT hits, LED, PPS, per-channel pedestal,
   integrity checks: duplicates, time going back, orphan/zero words).
   Needs pyzmq and numpy.
+- `example_run.py` - example of a complete run: powers the FEBs, enables
+  acquisition and trigger, optionally sets threshold and HV and waits for
+  the ramp, takes data with `mpmt_acq.py`, switches the HV off. Start here.
 - `stability.py` - charge (ADC), ToT and rate vs time in fixed chunks, with
   linear drift fits and a plot; works on a run that is still being taken
   (`mpmt_acq` writes to disk every 30 s, `--flush`).
@@ -39,6 +42,52 @@ or event-receiver-file). evproducer is started and stopped through
 mpmt-mss: `fpga.startAcquisition(host, port, mPMTID)` /
 `fpga.stopAcquisition()`, where `host` is the address of the PC as seen
 from the board. The PC must accept incoming connections on that port.
+
+## Quick start: mPMT behind an MCC
+
+When the mPMT is connected to an MCC, the MCC runs dnsmasq and gives the
+mPMT an address on a private network (one subnet per MCC port) that the PC
+cannot reach directly. Use the MCC as an ssh jump host:
+
+```bash
+# shell on the mPMT
+ssh -J root@<mcc> root@<mpmt>
+
+# mpmt-mss RPC (port 8000 on the mPMT) on localhost:8001 of the PC
+ssh -f -N -L 8001:<mpmt>:8000 root@<mcc>
+```
+`<mpmt>` is the address dnsmasq gave to the mPMT: see the leases on the MCC
+(`cat /var/lib/misc/dnsmasq.leases`) or ping the first address of the
+subnet of that port.
+
+The data go the other way: evproducer on the mPMT opens a TCP connection to
+the PC (port 5555). This works if the MCC forwards and NATs the mPMT
+subnet towards the PC network (`sysctl net.ipv4.ip_forward` = 1 and a
+MASQUERADE rule on the uplink interface, `iptables -t nat -S`) and if the
+PC firewall accepts port 5555. `--my-ip` is the address of the PC on the
+network the MCC uplink is on.
+
+Before the first run, on the mPMT:
+```bash
+systemctl stop mpmt-producer   # ToolDAQ producer: it holds the DMA otherwise
+mss_cli                        # alias in /root/.bashrc: interactive mpmt-mss client
+fpgaver                        # firmware version and commit
+```
+
+Then, on the PC:
+```bash
+# pedestal / noise run, HV untouched
+python3 example_run.py --mss http://localhost:8001/rpc --my-ip <pc> \
+    --channels 1-19 --duration 60 -o pedestal.raw
+
+# run with HV on all channels; the HV is switched off at the end
+python3 example_run.py --mss http://localhost:8001/rpc --my-ip <pc> \
+    --channels 1-19 --hv 1200 --threshold <thr> --duration 300 -o run1.raw
+```
+Channels that mpmt-mss does not list as PMT (e.g. LED slots in the LED
+firmware) or whose FEB does not answer are left out and reported. The
+decoded hits are written to the `.npz` next to the raw file, and the
+per-channel summary is printed at the end.
 
 ## 1. Fast data taking (recommended for long or high-rate runs)
 
